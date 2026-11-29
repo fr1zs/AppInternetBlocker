@@ -215,6 +215,27 @@ public partial class MainWindow : Window
         }
     }
 
+    private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!SearchBox.IsKeyboardFocusWithin) return;
+        if (IsDescendantOf(e.OriginalSource as DependencyObject, SearchBorder)) return;
+
+        Keyboard.ClearFocus();
+        FocusManager.SetFocusedElement(this, null);
+    }
+
+    private static bool IsDescendantOf(DependencyObject? element, DependencyObject ancestor)
+    {
+        while (element is not null)
+        {
+            if (ReferenceEquals(element, ancestor)) return true;
+            element = element is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(element)
+                : LogicalTreeHelper.GetParent(element);
+        }
+        return false;
+    }
+
     // --- GitHub Releases Updater ---
 
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e)

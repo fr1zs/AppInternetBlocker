@@ -6,7 +6,8 @@
         MinHeight="480" MinWidth="580"
         Background="Transparent" Foreground="{DynamicResource TextPrimaryBrush}"
         WindowStartupLocation="CenterScreen"
-        PreviewKeyDown="Window_PreviewKeyDown">
+        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewMouseDown="Window_PreviewMouseDown">
 
     <Window.Resources>
         <!-- Default Theme Brushes (updated dynamically by Device / Dark / Light) -->
