@@ -723,7 +723,7 @@
                                         Click="CheckUpdate_Click"/>
 
                                 <StackPanel VerticalAlignment="Center">
-                                    <TextBlock x:Name="VersionText" Text="Version 1.0.0"
+                                    <TextBlock x:Name="VersionText" Text="Version 1.0"
                                                FontSize="13" FontWeight="SemiBold"
                                                Foreground="{DynamicResource TextPrimaryBrush}"/>
                                     <TextBlock x:Name="UpdateStatusText" Text="Check GitHub releases for the latest version"
