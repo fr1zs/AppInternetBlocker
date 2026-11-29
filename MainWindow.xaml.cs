@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Net.NetworkInformation;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -36,6 +38,7 @@ public class CustomAppEntry
 public class RunningAppItem : INotifyPropertyChanged
 {
     private bool _isAllowed;
+    private bool _isPendingAdd;
 
     public string DisplayName { get; init; } = "";
     public string ExePath { get; init; } = "";
@@ -54,6 +57,17 @@ public class RunningAppItem : INotifyPropertyChanged
         }
     }
 
+    public bool IsPendingAdd
+    {
+        get => _isPendingAdd;
+        set
+        {
+            if (_isPendingAdd == value) return;
+            _isPendingAdd = value;
+            OnPropertyChanged();
+        }
+    }
+
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
@@ -61,17 +75,27 @@ public class RunningAppItem : INotifyPropertyChanged
 
 public partial class MainWindow : Window
 {
+    // Change GitHubRepo here if your GitHub repository uses a different name
+    private const string GitHubOwner = "fr1zs";
+    private const string GitHubRepo = "AppInternetBlocker";
+
+    private static readonly HttpClient UpdateHttp = CreateHttpClient();
+
     private List<RunningAppItem> _allApps = new();
     private readonly HashSet<string> _manualPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _blockAllPaths = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _isRefreshing;
     private bool _isUnblocking;
+    private bool _isUpdating;
     private bool _blockAllMode;
     private bool _isPollingNewApps;
     private bool _isLoadingSettings;
     private bool _forceExit;
     private bool _windowInitialized;
+
+    private string? _pendingUpdateUrl;
+    private string? _pendingUpdateVersion;
 
     private readonly DispatcherTimer _blockAllTimer;
     private WinForms.NotifyIcon? _trayIcon;
@@ -107,9 +131,30 @@ public partial class MainWindow : Window
     private const int DWMSBT_NONE = 1;
     private const int DWMSBT_MAINWINDOW = 2; // Windows 11 Mica
 
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("AppInternetBlocker-Updater/1.0");
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        return client;
+    }
+
+    private static Version CurrentAppVersion
+    {
+        get
+        {
+            var v = Assembly.GetExecutingAssembly().GetName().Version;
+            return v == null
+                ? new Version(1, 0, 0)
+                : new Version(v.Major, v.Minor, Math.Max(0, v.Build));
+        }
+    }
+
     public MainWindow()
     {
         InitializeComponent();
+
+        VersionText.Text = $"Version {CurrentAppVersion}";
 
         _blockAllTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _blockAllTimer.Tick += BlockAllTimer_Tick;
@@ -168,6 +213,199 @@ public partial class MainWindow : Window
             CloseSettings_Click(this, new RoutedEventArgs());
             e.Handled = true;
         }
+    }
+
+    // --- GitHub Releases Updater ---
+
+    private async void CheckUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating) return;
+
+        if (!string.IsNullOrEmpty(_pendingUpdateUrl))
+        {
+            await DownloadAndInstallUpdateAsync(_pendingUpdateUrl, _pendingUpdateVersion ?? "latest");
+            return;
+        }
+
+        await CheckForUpdateAsync();
+    }
+
+    private async Task CheckForUpdateAsync()
+    {
+        _isUpdating = true;
+        CheckUpdateButton.IsEnabled = false;
+        CheckUpdateButton.Content = "Checking...";
+        UpdateStatusText.Text = "Checking GitHub releases...";
+
+        try
+        {
+            string apiUrl = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases/latest";
+            using var response = await UpdateHttp.GetAsync(apiUrl);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                UpdateStatusText.Text = "No releases published yet on GitHub.";
+                CheckUpdateButton.Content = "Check for updates";
+                return;
+            }
+
+            response.EnsureSuccessStatusCode();
+            string json = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            string tag = root.GetProperty("tag_name").GetString()?.Trim() ?? "";
+            string cleanTag = tag.TrimStart('v', 'V');
+
+            if (!TryParseNormalizedVersion(cleanTag, out var latestVersion))
+            {
+                UpdateStatusText.Text = $"Latest release tag ({tag}) is not a valid version number.";
+                CheckUpdateButton.Content = "Check for updates";
+                return;
+            }
+
+            if (latestVersion <= CurrentAppVersion)
+            {
+                UpdateStatusText.Text = $"You're up to date (v{CurrentAppVersion}).";
+                CheckUpdateButton.Content = "Check for updates";
+                return;
+            }
+
+            string? exeDownloadUrl = null;
+            if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assets.EnumerateArray())
+                {
+                    string name = asset.GetProperty("name").GetString() ?? "";
+                    if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string url = asset.GetProperty("browser_download_url").GetString() ?? "";
+                    if (name.Equals("AppInternetBlocker.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        exeDownloadUrl = url;
+                        break;
+                    }
+                    exeDownloadUrl ??= url;
+                }
+            }
+
+            if (string.IsNullOrEmpty(exeDownloadUrl))
+            {
+                UpdateStatusText.Text = $"v{latestVersion} found, but no .exe asset is attached to the release.";
+                CheckUpdateButton.Content = "Check for updates";
+                return;
+            }
+
+            _pendingUpdateUrl = exeDownloadUrl;
+            _pendingUpdateVersion = latestVersion.ToString();
+            UpdateStatusText.Text = $"Update available: v{latestVersion}";
+            CheckUpdateButton.Content = $"Install v{latestVersion}";
+            CheckUpdateButton.Style = (Style)Resources["AccentButton"];
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusText.Text = $"Update check failed: {ex.Message}";
+            CheckUpdateButton.Content = "Check for updates";
+        }
+        finally
+        {
+            CheckUpdateButton.IsEnabled = true;
+            _isUpdating = false;
+        }
+    }
+
+    private async Task DownloadAndInstallUpdateAsync(string downloadUrl, string versionLabel)
+    {
+        string currentExe = Environment.ProcessPath ?? "";
+        if (string.IsNullOrEmpty(currentExe) || !File.Exists(currentExe))
+        {
+            UpdateStatusText.Text = "Could not locate the running executable.";
+            return;
+        }
+
+        _isUpdating = true;
+        CheckUpdateButton.IsEnabled = false;
+        CheckUpdateButton.Content = "Downloading...";
+        UpdateStatusText.Text = $"Downloading v{versionLabel}...";
+
+        string newExePath = currentExe + ".new";
+
+        try
+        {
+            using var response = await UpdateHttp.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+
+            long? totalBytes = response.Content.Headers.ContentLength;
+            await using var contentStream = await response.Content.ReadAsStreamAsync();
+            await using (var fileStream = new FileStream(newExePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
+            {
+                var buffer = new byte[81920];
+                long downloaded = 0;
+                int bytesRead;
+
+                while ((bytesRead = await contentStream.ReadAsync(buffer)) > 0)
+                {
+                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead));
+                    downloaded += bytesRead;
+
+                    if (totalBytes.HasValue && totalBytes.Value > 0)
+                    {
+                        int pct = (int)(downloaded * 100 / totalBytes.Value);
+                        UpdateStatusText.Text = $"Downloading v{versionLabel}... {pct}%";
+                    }
+                }
+            }
+
+            UpdateStatusText.Text = "Installing update and restarting...";
+
+            string scriptPath = Path.Combine(Path.GetTempPath(), $"AppInternetBlocker_update_{Environment.ProcessId}.cmd");
+            string script = $"""
+                @echo off
+                set /a tries=0
+                :retry
+                timeout /t 1 /nobreak >nul
+                move /y "{newExePath}" "{currentExe}" >nul 2>&1
+                if errorlevel 1 (
+                    set /a tries+=1
+                    if %tries% lss 20 goto retry
+                    exit /b 1
+                )
+                start "" "{currentExe}"
+                del "%~f0"
+                """;
+
+            await File.WriteAllTextAsync(scriptPath, script);
+
+            Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{scriptPath}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+
+            _forceExit = true;
+            Close();
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(newExePath)) File.Delete(newExePath); } catch { }
+            UpdateStatusText.Text = $"Update failed: {ex.Message}";
+            CheckUpdateButton.Content = $"Install v{versionLabel}";
+            CheckUpdateButton.IsEnabled = true;
+            _isUpdating = false;
+        }
+    }
+
+    private static bool TryParseNormalizedVersion(string input, out Version normalized)
+    {
+        normalized = new Version(0, 0, 0);
+        if (string.IsNullOrWhiteSpace(input)) return false;
+
+        int dashIdx = input.IndexOf('-');
+        if (dashIdx > 0) input = input[..dashIdx];
+
+        if (!Version.TryParse(input, out var parsed)) return false;
+        normalized = new Version(parsed.Major, Math.Max(0, parsed.Minor), Math.Max(0, parsed.Build));
+        return true;
     }
 
     // --- Theme Engine (Device / Dark / Light) ---
@@ -715,7 +953,7 @@ public partial class MainWindow : Window
         return fallbackName;
     }
 
-    private static RunningAppItem CreateAppItem(string path, string fallbackName, bool hasWindow, bool isBlocked, bool isManual)
+    private static RunningAppItem CreateAppItem(string path, string fallbackName, bool hasWindow, bool isBlocked, bool isManual, bool isPendingAdd = false)
     {
         return new RunningAppItem
         {
@@ -724,6 +962,7 @@ public partial class MainWindow : Window
             HasWindow = hasWindow,
             IsManual = isManual,
             IsAllowed = !isBlocked,
+            IsPendingAdd = isPendingAdd,
             Icon = GetExeIcon(path)
         };
     }
@@ -749,8 +988,22 @@ public partial class MainWindow : Window
                 || app.ExePath.Contains(query, StringComparison.OrdinalIgnoreCase);
         }).ToList();
 
+        // If the user pasted a valid .exe path that isn't in the list yet, show it right away with "+ Add App"
+        if (TryGetAddableExeFullPath(query, out string fullPath))
+        {
+            var previewItem = CreateAppItem(
+                fullPath,
+                fallbackName: Path.GetFileNameWithoutExtension(fullPath),
+                hasWindow: true,
+                isBlocked: false,
+                isManual: false,
+                isPendingAdd: true);
+
+            filtered.Insert(0, previewItem);
+        }
+
         AppList.ItemsSource = filtered;
-        UpdateFooterStatus(filtered.Count);
+        UpdateFooterStatus(filtered.Count(a => !a.IsPendingAdd));
     }
 
     private void UpdateFooterStatus(int shownCount)
@@ -759,41 +1012,77 @@ public partial class MainWindow : Window
         StatusText.Text = $"{shownCount} apps detected  •  {blockedCount} blocked";
     }
 
-    private static string CleanPathInput(string text) => text.Trim().Trim('"');
-
-    private bool IsAddableExePath(string cleanPath)
+    private static string CleanPathInput(string text)
     {
-        return cleanPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-            && File.Exists(cleanPath)
-            && !_manualPaths.Contains(cleanPath);
+        if (string.IsNullOrEmpty(text)) return "";
+
+        // Strip invisible Unicode directional/BOM characters Windows sometimes copies with paths
+        var cleaned = new string(text.Where(c =>
+            c != '\u200E' && c != '\u200F' && c != '\uFEFF' &&
+            (c < '\u202A' || c > '\u202E')).ToArray()).Trim();
+
+        while (cleaned.Length >= 2 &&
+               ((cleaned.StartsWith('"') && cleaned.EndsWith('"')) ||
+                (cleaned.StartsWith('\'') && cleaned.EndsWith('\'')) ||
+                (cleaned.StartsWith('“') && cleaned.EndsWith('”'))))
+        {
+            cleaned = cleaned[1..^1].Trim();
+        }
+
+        return cleaned.Trim('"', '\'', '“', '”').Trim();
     }
 
-    private void AddAppFromSearchPath()
+    private bool TryGetAddableExeFullPath(string cleanPath, out string fullPath)
     {
-        string cleanPath = CleanPathInput(SearchBox.Text);
-        if (!cleanPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(cleanPath))
+        fullPath = "";
+        if (string.IsNullOrWhiteSpace(cleanPath) || !cleanPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        try
+        {
+            if (!File.Exists(cleanPath))
+                return false;
+
+            string resolved = Path.GetFullPath(cleanPath);
+            bool alreadyExists = _allApps.Any(a => a.ExePath.Equals(resolved, StringComparison.OrdinalIgnoreCase))
+                              || _manualPaths.Contains(resolved);
+            if (alreadyExists)
+                return false;
+
+            fullPath = resolved;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void AddAppByPath(string rawPath)
+    {
+        string cleanPath = CleanPathInput(rawPath);
+        if (!TryGetAddableExeFullPath(cleanPath, out string fullPath))
             return;
 
-        string fullPath = Path.GetFullPath(cleanPath);
         _manualPaths.Add(fullPath);
         SaveSettings();
         RefreshCustomAppsUi();
 
-        if (!_allApps.Any(a => a.ExePath.Equals(fullPath, StringComparison.OrdinalIgnoreCase)))
-        {
-            var blockedPaths = FirewallManager.GetBlockedExePaths();
-            var item = CreateAppItem(
-                fullPath,
-                fallbackName: Path.GetFileNameWithoutExtension(fullPath),
-                hasWindow: true,
-                isBlocked: blockedPaths.Contains(fullPath),
-                isManual: true);
+        var blockedPaths = FirewallManager.GetBlockedExePaths();
+        var item = CreateAppItem(
+            fullPath,
+            fallbackName: Path.GetFileNameWithoutExtension(fullPath),
+            hasWindow: true,
+            isBlocked: blockedPaths.Contains(fullPath),
+            isManual: true,
+            isPendingAdd: false);
 
-            _allApps.Insert(0, item);
-        }
+        _allApps.Insert(0, item);
 
-        SearchBox.Clear();
-        ShowBlockedToggle.IsChecked = false;
+        // Keep the searched app visible right in place, now with the normal Allowed/Blocked toggle
+        if (ShowBlockedToggle.IsChecked == true)
+            ShowBlockedToggle.IsChecked = false;
+
         ApplyFilter();
     }
 
@@ -816,6 +1105,14 @@ public partial class MainWindow : Window
         }
     }
 
+    private void AddPendingApp_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is RunningAppItem item)
+        {
+            AddAppByPath(item.ExePath);
+        }
+    }
+
     private void ToggleInternet_Click(object sender, RoutedEventArgs e)
     {
         if (sender is CheckBox cb && cb.Tag is RunningAppItem item)
@@ -828,7 +1125,7 @@ public partial class MainWindow : Window
                 if (ShowBlockedToggle.IsChecked == true)
                     ApplyFilter();
                 else
-                    UpdateFooterStatus(AppList.Items.Count);
+                    UpdateFooterStatus(AppList.Items.Cast<RunningAppItem>().Count(a => !a.IsPendingAdd));
             }
             catch (Exception ex)
             {
@@ -887,28 +1184,32 @@ public partial class MainWindow : Window
         await LoadAppsAsync();
     }
 
+    private void SearchBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!SearchBox.IsFocused)
+        {
+            SearchBox.Focus();
+            SearchBox.CaretIndex = SearchBox.Text.Length;
+        }
+    }
+
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         bool hasText = !string.IsNullOrEmpty(SearchBox.Text);
         SearchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
         ClearSearchButton.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
-        AddByPathButton.Visibility = IsAddableExePath(CleanPathInput(SearchBox.Text))
-            ? Visibility.Visible
-            : Visibility.Collapsed;
 
         ApplyFilter();
     }
 
     private void SearchBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && IsAddableExePath(CleanPathInput(SearchBox.Text)))
+        if (e.Key == Key.Enter && TryGetAddableExeFullPath(CleanPathInput(SearchBox.Text), out _))
         {
-            AddAppFromSearchPath();
+            AddAppByPath(SearchBox.Text);
             e.Handled = true;
         }
     }
-
-    private void AddByPath_Click(object sender, RoutedEventArgs e) => AddAppFromSearchPath();
 
     private void ClearSearch_Click(object sender, RoutedEventArgs e)
     {
