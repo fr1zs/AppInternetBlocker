@@ -1,0 +1,17 @@
+# .NET build outputs
+bin/
+obj/
+dist/
+publish/
+
+# Visual Studio / IDE files
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vscode/
+
+# OS files
+Thumbs.db
+.DS_Store
